@@ -50,6 +50,57 @@ static const HWND SDL_HelperWindow = NULL;
 static bool coinitialized = false;
 static LPDIRECTINPUT8 dinput = NULL;
 
+// ---------------------------------------------------------------------------
+// Async DirectInput enumeration (snes9x SDL3 fork).
+//
+// IDirectInput8::EnumDevices blocks 70-100 ms on some HID drivers (observed on
+// Gamesir G7 Pro et al.) when USB devices arrive or leave. Running it on the
+// SDL main/event-pump thread stalls SDL_PollEvent for that long, which is
+// visible to the host as an input/video hitch.
+//
+// This worker thread owns its own DirectInput8 instance (its own STA COM
+// apartment) and performs the enumeration off-thread. The main thread's
+// SDL_DINPUT_JoystickDetect becomes non-blocking: it kicks the worker if
+// idle and merges any completed result into SYS_Joystick when ready.
+//
+// Gated by env/hint SDL_JOYSTICK_DIRECTINPUT_ASYNC; default on. If the
+// worker fails to start we fall back transparently to the original sync
+// path.
+// ---------------------------------------------------------------------------
+#define SDL_HINT_JOYSTICK_DIRECTINPUT_ASYNC "SDL_JOYSTICK_DIRECTINPUT_ASYNC"
+
+static SDL_Thread *s_di_worker_thread = NULL;
+static SDL_Mutex *s_di_worker_mutex = NULL;
+static SDL_Condition *s_di_worker_wake = NULL;
+
+// All fields below are protected by s_di_worker_mutex.
+static bool s_di_worker_quit = false;          // shutdown flag
+static bool s_di_worker_busy = false;          // true while worker is mid-enum
+static bool s_di_worker_request = false;       // main asked for an enum
+static bool s_di_worker_result_ready = false;  // s_di_worker_result is valid
+static bool s_di_worker_init_done = false;     // init handshake: worker replied
+static bool s_di_worker_alive = false;         // worker finished init successfully
+static JoyStick_DeviceData *s_di_worker_result = NULL; // completed fresh list
+
+// Worker-thread-owned:
+static LPDIRECTINPUT8 s_di_worker_dinput = NULL;
+static bool s_di_worker_coinit = false;
+
+static void FreeDIDeviceList(JoyStick_DeviceData *list)
+{
+    while (list) {
+        JoyStick_DeviceData *next = list->pNext;
+        SDL_free(list->joystickname);
+        SDL_free(list);
+        list = next;
+    }
+}
+
+// Forward decls (implementations follow the static helpers below).
+static bool StartDIAsyncWorker(void);
+static void StopDIAsyncWorker(void);
+static void MergeDIAsyncResult(JoyStick_DeviceData **pContext, JoyStick_DeviceData *fresh);
+
 // Taken from Wine - Thanks!
 static DIOBJECTDATAFORMAT dfDIJoystick2[] = {
     { &GUID_XAxis, DIJOFS_X, DIDFT_OPTIONAL | DIDFT_AXIS | DIDFT_ANYINSTANCE, DIDOI_ASPECTPOSITION },
@@ -441,6 +492,10 @@ bool SDL_DINPUT_JoystickInit(void)
         dinput = NULL;
         return SetDIerror("IDirectInput::Initialize", result);
     }
+
+    // Best-effort: start the async enumeration worker. Failure just falls
+    // back to the original synchronous path in SDL_DINPUT_JoystickDetect.
+    (void)StartDIAsyncWorker();
     return true;
 }
 
@@ -453,6 +508,274 @@ static int GetSteamVirtualGamepadSlot(Uint16 vendor_id, Uint16 product_id, const
         (void)SDL_sscanf(device_path, "\\\\?\\HID#VID_28DE&PID_11FF&IG_0%d", &slot);
     }
     return slot;
+}
+
+// ---------------------------------------------------------------------------
+// Async enumeration worker implementation.
+// ---------------------------------------------------------------------------
+
+// Enum callback for the worker. Builds a fresh linked list of candidate
+// JoyStick_DeviceData entries (no side effects on SYS_Joystick / pContext).
+// The main thread will later merge this list against the live snapshot.
+static BOOL CALLBACK DIAsyncEnumCollectCallback(LPCDIDEVICEINSTANCE pDeviceInstance, LPVOID pContext)
+{
+    JoyStick_DeviceData **ppHead = (JoyStick_DeviceData **)pContext;
+    JoyStick_DeviceData *entry = NULL;
+    Uint16 vendor = 0, product = 0, version = 0;
+    char *hidPath = NULL;
+    char *manufacturer_string = NULL;
+    char *product_string = NULL;
+    LPDIRECTINPUTDEVICE8 device = NULL;
+
+    if (!(pDeviceInstance->dwDevType & DIDEVTYPE_HID)) {
+        goto done;
+    }
+    if (FAILED(IDirectInput8_CreateDevice(s_di_worker_dinput, &pDeviceInstance->guidInstance, &device, NULL))) {
+        goto done;
+    }
+    if (!QueryDevicePath(device, &hidPath)) goto done;
+    if (!QueryDeviceInfo(device, &vendor, &product)) goto done;
+    if (!QueryDeviceName(device, vendor, product, &manufacturer_string, &product_string)) goto done;
+
+    if (SDL_IsXInputDevice(vendor, product, hidPath)) goto done;
+    if (SDL_ShouldIgnoreJoystick(vendor, product, version, product_string)) goto done;
+    if (SDL_JoystickHandledByAnotherDriver(&SDL_WINDOWS_JoystickDriver, vendor, product, version, product_string)) goto done;
+
+    entry = (JoyStick_DeviceData *)SDL_calloc(1, sizeof(*entry));
+    if (!entry) goto done;
+
+    entry->steam_virtual_gamepad_slot = GetSteamVirtualGamepadSlot(vendor, product, hidPath);
+    SDL_strlcpy(entry->path, hidPath, SDL_arraysize(entry->path));
+    SDL_memcpy(&entry->dxdevice, pDeviceInstance, sizeof(DIDEVICEINSTANCE));
+
+    entry->joystickname = SDL_CreateJoystickName(vendor, product, manufacturer_string, product_string);
+    if (!entry->joystickname) {
+        SDL_free(entry);
+        entry = NULL;
+        goto done;
+    }
+    if (vendor && product) {
+        entry->guid = SDL_CreateJoystickGUID(SDL_HARDWARE_BUS_USB, vendor, product, version, manufacturer_string, product_string, 0, 0);
+    } else {
+        entry->guid = SDL_CreateJoystickGUID(SDL_HARDWARE_BUS_BLUETOOTH, vendor, product, version, manufacturer_string, product_string, 0, 0);
+    }
+    entry->pNext = *ppHead;
+    *ppHead = entry;
+
+done:
+    SDL_free(hidPath);
+    SDL_free(manufacturer_string);
+    SDL_free(product_string);
+    if (device) {
+        IDirectInputDevice8_Release(device);
+    }
+    return DIENUM_CONTINUE;
+}
+
+static int SDLCALL DIAsyncWorkerThread(void *unused)
+{
+    HRESULT hr;
+    HINSTANCE instance;
+    bool init_ok = false;
+    (void)unused;
+
+    hr = WIN_CoInitialize();
+    if (FAILED(hr)) {
+        goto announce_init;
+    }
+    s_di_worker_coinit = true;
+
+    hr = CoCreateInstance(&CLSID_DirectInput8, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_IDirectInput8, (LPVOID *)&s_di_worker_dinput);
+    if (FAILED(hr) || !s_di_worker_dinput) {
+        goto announce_init;
+    }
+
+    instance = GetModuleHandle(NULL);
+    if (!instance) {
+        goto announce_init;
+    }
+    hr = IDirectInput8_Initialize(s_di_worker_dinput, instance, DIRECTINPUT_VERSION);
+    if (FAILED(hr)) {
+        goto announce_init;
+    }
+    init_ok = true;
+
+announce_init:
+    // Hand the init result back to StartDIAsyncWorker so it can decide whether
+    // to keep the worker alive or tear it down and use the sync fallback.
+    SDL_LockMutex(s_di_worker_mutex);
+    s_di_worker_alive = init_ok;
+    s_di_worker_init_done = true;
+    SDL_BroadcastCondition(s_di_worker_wake);
+    if (!init_ok) {
+        SDL_UnlockMutex(s_di_worker_mutex);
+        goto cleanup;
+    }
+    // fall through with mutex held
+    for (;;) {
+        while (!s_di_worker_quit && !s_di_worker_request) {
+            SDL_WaitCondition(s_di_worker_wake, s_di_worker_mutex);
+        }
+        if (s_di_worker_quit) {
+            break;
+        }
+        s_di_worker_request = false;
+        s_di_worker_busy = true;
+        SDL_UnlockMutex(s_di_worker_mutex);
+
+        JoyStick_DeviceData *fresh = NULL;
+        IDirectInput8_EnumDevices(s_di_worker_dinput, DI8DEVCLASS_GAMECTRL,
+                                  DIAsyncEnumCollectCallback, &fresh,
+                                  DIEDFL_ATTACHEDONLY);
+
+        SDL_LockMutex(s_di_worker_mutex);
+        // Any prior unconsumed result is stale; drop it.
+        if (s_di_worker_result) {
+            FreeDIDeviceList(s_di_worker_result);
+        }
+        s_di_worker_result = fresh;
+        s_di_worker_result_ready = true;
+        s_di_worker_busy = false;
+    }
+    SDL_UnlockMutex(s_di_worker_mutex);
+
+cleanup:
+    if (s_di_worker_dinput) {
+        IDirectInput8_Release(s_di_worker_dinput);
+        s_di_worker_dinput = NULL;
+    }
+    if (s_di_worker_coinit) {
+        WIN_CoUninitialize();
+        s_di_worker_coinit = false;
+    }
+    return 0;
+}
+
+static bool StartDIAsyncWorker(void)
+{
+    if (!SDL_GetHintBoolean(SDL_HINT_JOYSTICK_DIRECTINPUT_ASYNC, true)) {
+        return false;
+    }
+
+    s_di_worker_mutex = SDL_CreateMutex();
+    if (!s_di_worker_mutex) {
+        return false;
+    }
+    s_di_worker_wake = SDL_CreateCondition();
+    if (!s_di_worker_wake) {
+        SDL_DestroyMutex(s_di_worker_mutex);
+        s_di_worker_mutex = NULL;
+        return false;
+    }
+    s_di_worker_quit = false;
+    s_di_worker_busy = false;
+    s_di_worker_request = false;
+    s_di_worker_result_ready = false;
+    s_di_worker_init_done = false;
+    s_di_worker_alive = false;
+    s_di_worker_result = NULL;
+
+    s_di_worker_thread = SDL_CreateThread(DIAsyncWorkerThread, "SDL_dinput_scan", NULL);
+    if (!s_di_worker_thread) {
+        SDL_DestroyCondition(s_di_worker_wake);
+        SDL_DestroyMutex(s_di_worker_mutex);
+        s_di_worker_wake = NULL;
+        s_di_worker_mutex = NULL;
+        return false;
+    }
+
+    // Wait for the worker to finish its COM + DI8 init handshake. If init
+    // fails we tear the thread down and fall back to the sync path.
+    SDL_LockMutex(s_di_worker_mutex);
+    while (!s_di_worker_init_done) {
+        SDL_WaitCondition(s_di_worker_wake, s_di_worker_mutex);
+    }
+    bool alive = s_di_worker_alive;
+    SDL_UnlockMutex(s_di_worker_mutex);
+
+    if (!alive) {
+        SDL_WaitThread(s_di_worker_thread, NULL);
+        s_di_worker_thread = NULL;
+        SDL_DestroyCondition(s_di_worker_wake);
+        SDL_DestroyMutex(s_di_worker_mutex);
+        s_di_worker_wake = NULL;
+        s_di_worker_mutex = NULL;
+        return false;
+    }
+    return true;
+}
+
+static void StopDIAsyncWorker(void)
+{
+    if (!s_di_worker_thread) {
+        return;
+    }
+
+    SDL_LockMutex(s_di_worker_mutex);
+    s_di_worker_quit = true;
+    SDL_BroadcastCondition(s_di_worker_wake);
+    SDL_UnlockMutex(s_di_worker_mutex);
+
+    // The worker may briefly take the global joysticks lock via filter helpers.
+    // Drop it around the wait to avoid deadlocking on an in-flight enum.
+    SDL_AssertJoysticksLocked();
+    SDL_UnlockJoysticks();
+    SDL_WaitThread(s_di_worker_thread, NULL);
+    SDL_LockJoysticks();
+    s_di_worker_thread = NULL;
+
+    SDL_DestroyCondition(s_di_worker_wake);
+    SDL_DestroyMutex(s_di_worker_mutex);
+    s_di_worker_wake = NULL;
+    s_di_worker_mutex = NULL;
+
+    FreeDIDeviceList(s_di_worker_result);
+    s_di_worker_result = NULL;
+    s_di_worker_result_ready = false;
+}
+
+// Merge a fresh worker list into the detect pipeline. `*pContext` is the
+// pre-enum snapshot of SYS_Joystick; entries whose path matches an existing
+// device get reused (preserving its nInstanceID). Unmatched fresh entries
+// become new devices via WINDOWS_AddJoystickDevice. Whatever remains in
+// `*pContext` after this call is what the caller treats as removed.
+static void MergeDIAsyncResult(JoyStick_DeviceData **pContext, JoyStick_DeviceData *fresh)
+{
+    while (fresh) {
+        JoyStick_DeviceData *next = fresh->pNext;
+        JoyStick_DeviceData *prev = NULL, *cur = *pContext, *matched = NULL;
+
+        fresh->pNext = NULL;
+
+        while (cur) {
+            if (SDL_strcmp(cur->path, fresh->path) == 0) {
+                matched = cur;
+                if (prev) {
+                    prev->pNext = cur->pNext;
+                } else {
+                    *pContext = cur->pNext;
+                }
+                matched->pNext = NULL;
+                break;
+            }
+            prev = cur;
+            cur = cur->pNext;
+        }
+
+        if (matched) {
+            // Keep the existing entry (preserves nInstanceID); just refresh dxdevice.
+            SDL_memcpy(&matched->dxdevice, &fresh->dxdevice, sizeof(DIDEVICEINSTANCE));
+            matched->pNext = SYS_Joystick;
+            SYS_Joystick = matched;
+            SDL_free(fresh->joystickname);
+            SDL_free(fresh);
+        } else {
+            WINDOWS_AddJoystickDevice(fresh);
+        }
+
+        fresh = next;
+    }
 }
 
 // helper function for direct input, gets called for each connected joystick
@@ -553,6 +876,32 @@ void SDL_DINPUT_JoystickDetect(JoyStick_DeviceData **pContext)
         return;
     }
 
+    // Async path: consume any completed enumeration result from the worker,
+    // then request a fresh one if it's idle. Never blocks the caller.
+    if (s_di_worker_thread) {
+        JoyStick_DeviceData *fresh = NULL;
+        bool have_result = false;
+
+        SDL_LockMutex(s_di_worker_mutex);
+        if (s_di_worker_result_ready) {
+            fresh = s_di_worker_result;
+            s_di_worker_result = NULL;
+            s_di_worker_result_ready = false;
+            have_result = true;
+        }
+        if (!s_di_worker_busy && !s_di_worker_request) {
+            s_di_worker_request = true;
+            SDL_SignalCondition(s_di_worker_wake);
+        }
+        SDL_UnlockMutex(s_di_worker_mutex);
+
+        if (have_result) {
+            MergeDIAsyncResult(pContext, fresh);
+        }
+        return;
+    }
+
+    // Sync fallback.
     IDirectInput8_EnumDevices(dinput, DI8DEVCLASS_GAMECTRL, EnumJoystickDetectCallback, pContext, DIEDFL_ATTACHEDONLY);
 }
 
@@ -1156,6 +1505,8 @@ void SDL_DINPUT_JoystickClose(SDL_Joystick *joystick)
 
 void SDL_DINPUT_JoystickQuit(void)
 {
+    StopDIAsyncWorker();
+
     if (dinput != NULL) {
         IDirectInput8_Release(dinput);
         dinput = NULL;
