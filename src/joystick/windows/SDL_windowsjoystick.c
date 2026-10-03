@@ -388,9 +388,11 @@ static int WINDOWS_JoystickGetCount(void)
 void WINDOWS_JoystickDetect(void)
 {
     JoyStick_DeviceData *pCurList = NULL;
+    const bool changed = WindowsDeviceChanged();
 
-    // only enum the devices if the joystick thread told us something changed
-    if (!WindowsDeviceChanged()) {
+    // only enum the devices if the joystick thread told us something changed,
+    // or an async DirectInput scan has finished and its result is waiting
+    if (!changed && !SDL_DINPUT_JoystickDetectPending()) {
         return; // thread hasn't signaled, nothing to do right now.
     }
 
@@ -398,13 +400,15 @@ void WINDOWS_JoystickDetect(void)
         SDL_LockMutex(s_mutexJoyStickEnum);
     }
 
-    s_lastDeviceChange = WIN_GetLastDeviceNotification();
+    if (changed) {
+        s_lastDeviceChange = WIN_GetLastDeviceNotification();
+    }
 
     pCurList = SYS_Joystick;
     SYS_Joystick = NULL;
 
     // Look for DirectInput joysticks, wheels, head trackers, gamepads, etc..
-    SDL_DINPUT_JoystickDetect(&pCurList);
+    SDL_DINPUT_JoystickDetect(&pCurList, changed);
 
     // Look for XInput devices. Do this last, so they're first in the final list.
     SDL_XINPUT_JoystickDetect(&pCurList);

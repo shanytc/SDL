@@ -60,8 +60,10 @@ static LPDIRECTINPUT8 dinput = NULL;
 //
 // This worker thread owns its own DirectInput8 instance (its own STA COM
 // apartment) and performs the enumeration off-thread. The main thread's
-// SDL_DINPUT_JoystickDetect becomes non-blocking: it kicks the worker if
-// idle and merges any completed result into SYS_Joystick when ready.
+// SDL_DINPUT_JoystickDetect becomes non-blocking: it kicks the worker on a
+// device change and merges any completed result into SYS_Joystick when ready.
+// The first scan stays synchronous so devices present at startup show up
+// before SDL_Init returns.
 //
 // Gated by env/hint SDL_JOYSTICK_DIRECTINPUT_ASYNC; default on. If the
 // worker fails to start we fall back transparently to the original sync
@@ -85,6 +87,9 @@ static JoyStick_DeviceData *s_di_worker_result = NULL; // completed fresh list
 // Worker-thread-owned:
 static LPDIRECTINPUT8 s_di_worker_dinput = NULL;
 static bool s_di_worker_coinit = false;
+
+// Main-thread-owned: the startup scan has run (synchronously).
+static bool s_di_initial_scan_done = false;
 
 static void FreeDIDeviceList(JoyStick_DeviceData *list)
 {
@@ -870,15 +875,50 @@ err:
 #undef CHECK
 }
 
-void SDL_DINPUT_JoystickDetect(JoyStick_DeviceData **pContext)
+// Move the snapshot's DirectInput entries back to SYS_Joystick so they aren't
+// reported as removed while a scan is still in flight.
+static void KeepDIDevices(JoyStick_DeviceData **pContext)
+{
+    JoyStick_DeviceData *prev = NULL, *cur = *pContext;
+
+    while (cur) {
+        JoyStick_DeviceData *next = cur->pNext;
+        if (!cur->bXInputDevice) {
+            if (prev) {
+                prev->pNext = next;
+            } else {
+                *pContext = next;
+            }
+            cur->pNext = SYS_Joystick;
+            SYS_Joystick = cur;
+        } else {
+            prev = cur;
+        }
+        cur = next;
+    }
+}
+
+bool SDL_DINPUT_JoystickDetectPending(void)
+{
+    bool pending = false;
+
+    if (s_di_worker_thread) {
+        SDL_LockMutex(s_di_worker_mutex);
+        pending = s_di_worker_result_ready;
+        SDL_UnlockMutex(s_di_worker_mutex);
+    }
+    return pending;
+}
+
+void SDL_DINPUT_JoystickDetect(JoyStick_DeviceData **pContext, bool rescan)
 {
     if (!dinput) {
         return;
     }
 
     // Async path: consume any completed enumeration result from the worker,
-    // then request a fresh one if it's idle. Never blocks the caller.
-    if (s_di_worker_thread) {
+    // and request a fresh one on a device change. Never blocks the caller.
+    if (s_di_worker_thread && s_di_initial_scan_done) {
         JoyStick_DeviceData *fresh = NULL;
         bool have_result = false;
 
@@ -889,7 +929,8 @@ void SDL_DINPUT_JoystickDetect(JoyStick_DeviceData **pContext)
             s_di_worker_result_ready = false;
             have_result = true;
         }
-        if (!s_di_worker_busy && !s_di_worker_request) {
+        if (rescan) {
+            // Also queues a second pass if a scan is mid-flight; it may predate this change.
             s_di_worker_request = true;
             SDL_SignalCondition(s_di_worker_wake);
         }
@@ -897,12 +938,15 @@ void SDL_DINPUT_JoystickDetect(JoyStick_DeviceData **pContext)
 
         if (have_result) {
             MergeDIAsyncResult(pContext, fresh);
+        } else {
+            KeepDIDevices(pContext);
         }
         return;
     }
 
-    // Sync fallback.
+    // Startup scan, or sync fallback when the worker isn't running.
     IDirectInput8_EnumDevices(dinput, DI8DEVCLASS_GAMECTRL, EnumJoystickDetectCallback, pContext, DIEDFL_ATTACHEDONLY);
+    s_di_initial_scan_done = true;
 }
 
 // helper function for direct input, gets called for each connected joystick
@@ -1506,6 +1550,7 @@ void SDL_DINPUT_JoystickClose(SDL_Joystick *joystick)
 void SDL_DINPUT_JoystickQuit(void)
 {
     StopDIAsyncWorker();
+    s_di_initial_scan_done = false;
 
     if (dinput != NULL) {
         IDirectInput8_Release(dinput);
@@ -1527,8 +1572,13 @@ bool SDL_DINPUT_JoystickInit(void)
     return true;
 }
 
-void SDL_DINPUT_JoystickDetect(JoyStick_DeviceData **pContext)
+void SDL_DINPUT_JoystickDetect(JoyStick_DeviceData **pContext, bool rescan)
 {
+}
+
+bool SDL_DINPUT_JoystickDetectPending(void)
+{
+    return false;
 }
 
 bool SDL_DINPUT_JoystickPresent(Uint16 vendor, Uint16 product, Uint16 version)
