@@ -458,6 +458,49 @@ DIEFFECT *CreateRumbleEffectData(Sint16 magnitude)
     return effect;
 }
 
+typedef struct
+{
+    DWORD axes[2];
+    DWORD count;
+} RumbleAxes;
+
+// Collects the device's force feedback axes, as SDL_dinputhaptic.c does.
+static BOOL CALLBACK EnumRumbleAxesCallback(LPCDIDEVICEOBJECTINSTANCE object, LPVOID context)
+{
+    RumbleAxes *axes = (RumbleAxes *)context;
+    const GUID *guid = &object->guidType;
+    DWORD offset, i;
+
+    if (!(object->dwType & DIDFT_AXIS) || !(object->dwFlags & DIDOI_FFACTUATOR)) {
+        return DIENUM_CONTINUE;
+    }
+
+    if (SDL_memcmp(guid, &GUID_XAxis, sizeof(*guid)) == 0) {
+        offset = DIJOFS_X;
+    } else if (SDL_memcmp(guid, &GUID_YAxis, sizeof(*guid)) == 0) {
+        offset = DIJOFS_Y;
+    } else if (SDL_memcmp(guid, &GUID_ZAxis, sizeof(*guid)) == 0) {
+        offset = DIJOFS_Z;
+    } else if (SDL_memcmp(guid, &GUID_RxAxis, sizeof(*guid)) == 0) {
+        offset = DIJOFS_RX;
+    } else if (SDL_memcmp(guid, &GUID_RyAxis, sizeof(*guid)) == 0) {
+        offset = DIJOFS_RY;
+    } else if (SDL_memcmp(guid, &GUID_RzAxis, sizeof(*guid)) == 0) {
+        offset = DIJOFS_RZ;
+    } else {
+        return DIENUM_CONTINUE;
+    }
+
+    for (i = 0; i < axes->count; ++i) {
+        if (axes->axes[i] == offset) {
+            return DIENUM_CONTINUE;
+        }
+    }
+    axes->axes[axes->count++] = offset;
+
+    return (axes->count < SDL_arraysize(axes->axes)) ? DIENUM_CONTINUE : DIENUM_STOP;
+}
+
 bool SDL_DINPUT_JoystickInit(void)
 {
     HRESULT result;
@@ -1267,6 +1310,8 @@ bool SDL_DINPUT_JoystickOpen(SDL_Joystick *joystick, JoyStick_DeviceData *joysti
 static bool SDL_DINPUT_JoystickInitRumble(SDL_Joystick *joystick, Sint16 magnitude)
 {
     HRESULT result;
+    RumbleAxes axes;
+    DWORD i;
 
     // Reset and then enable actuators
     result = IDirectInputDevice8_SendForceFeedbackCommand(joystick->hwdata->InputDevice, DISFFC_RESET);
@@ -1291,9 +1336,25 @@ static bool SDL_DINPUT_JoystickInitRumble(SDL_Joystick *joystick, Sint16 magnitu
         return false;
     }
 
+    // DirectInput rejects an effect unless its axes are the device's own force feedback axes
+    SDL_zero(axes);
+    IDirectInputDevice8_EnumObjects(joystick->hwdata->InputDevice, EnumRumbleAxesCallback, &axes, DIDFT_AXIS);
+    if (axes.count == 0) {
+        FreeRumbleEffectData(joystick->hwdata->ffeffect);
+        joystick->hwdata->ffeffect = NULL;
+        return SDL_SetError("Device has no force feedback axes");
+    }
+    joystick->hwdata->ffeffect->cAxes = axes.count;
+    for (i = 0; i < axes.count; ++i) {
+        joystick->hwdata->ffeffect->rgdwAxes[i] = axes.axes[i];
+    }
+
     result = IDirectInputDevice8_CreateEffect(joystick->hwdata->InputDevice, &GUID_Sine,
                                               joystick->hwdata->ffeffect, &joystick->hwdata->ffeffect_ref, NULL);
     if (FAILED(result)) {
+        // don't leak the effect data on every retry
+        FreeRumbleEffectData(joystick->hwdata->ffeffect);
+        joystick->hwdata->ffeffect = NULL;
         return SetDIerror("IDirectInputDevice8::CreateEffect", result);
     }
     return true;
