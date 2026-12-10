@@ -85,6 +85,9 @@ struct joystick_hwdata
     Uint64 ff_refresh_ticks; // when to re-send the constant-force pulse; 0 = idle
     DIEFFECT *ffeffect;
     LPDIRECTINPUTEFFECT ffeffect_ref;
+    char *sanwa_path;         // Sanwa 400-JYP62U HID path: rumble without its 32-bit-only FF driver
+    SDL_hid_device *sanwa_hid; // open once DirectInput rumble fails; rumble then goes here
+    Uint8 sanwa_effect[8];    // last download report, re-sent with each pulse
 #endif
 
     bool bXInputDevice; // true if this device supports using the xinput API rather than DirectInput

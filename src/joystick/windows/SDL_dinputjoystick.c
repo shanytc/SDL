@@ -418,6 +418,10 @@ void FreeRumbleEffectData(DIEFFECT *effect)
 #define DINPUT_RUMBLE_PULSE_MS   200
 #define DINPUT_RUMBLE_REFRESH_MS 100
 
+// Sanwa 400-JYP62U in DirectInput mode; its FF driver (GameCntrlDrv.DLL) is 32-bit only
+#define USB_VENDOR_SANWA_SUPPLY  0x11C0
+#define USB_PRODUCT_SANWA_JYP62U 0x5044
+
 DIEFFECT *CreateRumbleEffectData(Sint16 magnitude, bool constant)
 {
     DIEFFECT *effect;
@@ -1203,6 +1207,7 @@ bool SDL_DINPUT_JoystickOpen(SDL_Joystick *joystick, JoyStick_DeviceData *joysti
 {
     HRESULT result;
     DIPROPDWORD dipdw;
+    Uint16 vendor = 0, product = 0;
 
     joystick->hwdata->buffered = true;
     joystick->hwdata->Capabilities.dwSize = sizeof(DIDEVCAPS);
@@ -1287,6 +1292,20 @@ bool SDL_DINPUT_JoystickOpen(SDL_Joystick *joystick, JoyStick_DeviceData *joysti
         */
 
         SDL_SetBooleanProperty(SDL_GetJoystickProperties(joystick), SDL_PROP_JOYSTICK_CAP_RUMBLE_BOOLEAN, true);
+    }
+
+    // Keep a Sanwa pad's HID path, so rumble can go to the pad directly where its driver can't load
+    if (QueryDeviceInfo(joystick->hwdata->InputDevice, &vendor, &product) &&
+        vendor == USB_VENDOR_SANWA_SUPPLY && product == USB_PRODUCT_SANWA_JYP62U) {
+        DIPROPGUIDANDPATH dippath;
+        SDL_zero(dippath);
+        dippath.diph.dwSize = sizeof(dippath);
+        dippath.diph.dwHeaderSize = sizeof(dippath.diph);
+        dippath.diph.dwHow = DIPH_DEVICE;
+        if (SUCCEEDED(IDirectInputDevice8_GetProperty(joystick->hwdata->InputDevice, DIPROP_GUIDANDPATH, &dippath.diph))) {
+            joystick->hwdata->sanwa_path = WIN_StringToUTF8W(dippath.wszPath);
+            SDL_SetBooleanProperty(SDL_GetJoystickProperties(joystick), SDL_PROP_JOYSTICK_CAP_RUMBLE_BOOLEAN, true);
+        }
     }
 
     // What buttons and axes does it have?
@@ -1388,6 +1407,63 @@ static bool SDL_DINPUT_JoystickInitRumble(SDL_Joystick *joystick, Sint16 magnitu
     return true;
 }
 
+// The Sanwa driver's HID output reports, as decoded from GameCntrlDrv.DLL: report 0, [command, 6 parameter bytes]
+static bool SanwaWrite(SDL_Joystick *joystick, Uint8 command, Uint8 param)
+{
+    const Uint8 report[8] = { 0x00, command, param };
+    return SDL_hid_write(joystick->hwdata->sanwa_hid, report, sizeof(report)) >= 0;
+}
+
+// Download, then start (command 2, by effect type), as the driver does for each DirectInput Start
+static bool SanwaPlay(SDL_Joystick *joystick)
+{
+    return SDL_hid_write(joystick->hwdata->sanwa_hid, joystick->hwdata->sanwa_effect, sizeof(joystick->hwdata->sanwa_effect)) >= 0 &&
+           SanwaWrite(joystick, 0x02, joystick->hwdata->sanwa_effect[2] & 0x0F);
+}
+
+static bool SanwaOpen(SDL_Joystick *joystick)
+{
+    joystick->hwdata->sanwa_hid = SDL_hid_open_path(joystick->hwdata->sanwa_path);
+    if (!joystick->hwdata->sanwa_hid) {
+        return SDL_SetError("Couldn't open the pad's HID device for rumble");
+    }
+    // DISFFC_RESET: stop all, then reset
+    SanwaWrite(joystick, 0x06, 0x00);
+    SanwaWrite(joystick, 0x04, 0x00);
+    return true;
+}
+
+static bool SanwaRumble(SDL_Joystick *joystick, LONG level, LONG direction)
+{
+    Uint8 *effect = joystick->hwdata->sanwa_effect;
+    Uint8 strength;
+
+    if (level == 0) {
+        joystick->hwdata->ff_refresh_ticks = 0;
+        return SanwaWrite(joystick, 0x03, 0x01) || SDL_SetError("Couldn't write the rumble stop report");
+    }
+
+    // a constant force: motors 0x80 left / 0x40 right | type 1, the pulse length, then strength 0-15
+    // (the driver sends steps 1-4 as 3-6)
+    strength = (Uint8)((level * 15 + 8) / 10000);
+    if (strength >= 1 && strength <= 4) {
+        strength += 2;
+    }
+    effect[0] = 0x00;
+    effect[1] = 0x01;
+    effect[2] = (direction < 0 ? 0x80 : direction > 0 ? 0x40 : 0xC0) | 0x01;
+    effect[3] = (Uint8)(DINPUT_RUMBLE_PULSE_MS >> 8);
+    effect[4] = (Uint8)(DINPUT_RUMBLE_PULSE_MS & 0xFF);
+    effect[5] = 0x10;
+    effect[6] = 0xE0;
+    effect[7] = strength;
+    if (!SanwaPlay(joystick)) {
+        return SDL_SetError("Couldn't write the rumble report");
+    }
+    joystick->hwdata->ff_refresh_ticks = SDL_GetTicks() + DINPUT_RUMBLE_REFRESH_MS;
+    return true;
+}
+
 bool SDL_DINPUT_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble)
 {
     HRESULT result;
@@ -1404,18 +1480,24 @@ bool SDL_DINPUT_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency_rumb
         level = 667;
     }
 
-    if (!(joystick->hwdata->Capabilities.dwFlags & DIDC_FORCEFEEDBACK)) {
+    if (!(joystick->hwdata->Capabilities.dwFlags & DIDC_FORCEFEEDBACK) && !joystick->hwdata->sanwa_path) {
         return SDL_Unsupported();
     }
 
-    if (!joystick->hwdata->ff_initialized) {
+    if (!joystick->hwdata->ff_initialized && !joystick->hwdata->sanwa_hid) {
         if (level == 0 && magnitude == 0) {
             return true; // nothing playing yet
         }
-        if (!SDL_DINPUT_JoystickInitRumble(joystick, magnitude)) {
+        if ((joystick->hwdata->Capabilities.dwFlags & DIDC_FORCEFEEDBACK) && SDL_DINPUT_JoystickInitRumble(joystick, magnitude)) {
+            joystick->hwdata->ff_initialized = true;
+        } else if (!joystick->hwdata->sanwa_path || !SanwaOpen(joystick)) {
             return false;
         }
-        joystick->hwdata->ff_initialized = true;
+    }
+
+    // a 64-bit process can't load the Sanwa driver, so send the pad its reports here
+    if (joystick->hwdata->sanwa_hid) {
+        return SanwaRumble(joystick, level, direction);
     }
 
     // Stop rather than play zero strength, so the motors turn off at once
@@ -1638,7 +1720,11 @@ void SDL_DINPUT_JoystickUpdate(SDL_Joystick *joystick)
 
     // keep the constant-force pulse going until rumble is stopped
     if (joystick->hwdata->ff_refresh_ticks && SDL_GetTicks() >= joystick->hwdata->ff_refresh_ticks) {
-        IDirectInputEffect_Start(joystick->hwdata->ffeffect_ref, 1, 0);
+        if (joystick->hwdata->sanwa_hid) {
+            SanwaPlay(joystick);
+        } else {
+            IDirectInputEffect_Start(joystick->hwdata->ffeffect_ref, 1, 0);
+        }
         joystick->hwdata->ff_refresh_ticks = SDL_GetTicks() + DINPUT_RUMBLE_REFRESH_MS;
     }
 
@@ -1666,6 +1752,13 @@ void SDL_DINPUT_JoystickClose(SDL_Joystick *joystick)
         FreeRumbleEffectData(joystick->hwdata->ffeffect);
         joystick->hwdata->ffeffect = NULL;
     }
+    if (joystick->hwdata->sanwa_hid) {
+        SanwaWrite(joystick, 0x06, 0x00); // stop all
+        SDL_hid_close(joystick->hwdata->sanwa_hid);
+        joystick->hwdata->sanwa_hid = NULL;
+    }
+    SDL_free(joystick->hwdata->sanwa_path);
+    joystick->hwdata->sanwa_path = NULL;
     IDirectInputDevice8_Unacquire(joystick->hwdata->InputDevice);
     IDirectInputDevice8_Release(joystick->hwdata->InputDevice);
     joystick->hwdata->ff_initialized = false;
