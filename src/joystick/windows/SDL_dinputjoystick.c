@@ -414,10 +414,15 @@ void FreeRumbleEffectData(DIEFFECT *effect)
     SDL_free(effect);
 }
 
-DIEFFECT *CreateRumbleEffectData(Sint16 magnitude)
+// Constant-force rumble plays in pulses (as N-Rage does, 150 ms): Sanwa pads ignore Stop on an endless effect.
+#define DINPUT_RUMBLE_PULSE_MS   200
+#define DINPUT_RUMBLE_REFRESH_MS 100
+
+DIEFFECT *CreateRumbleEffectData(Sint16 magnitude, bool constant)
 {
     DIEFFECT *effect;
     DIPERIODIC *periodic;
+    DICONSTANTFORCE *force;
 
     // Create the effect
     effect = (DIEFFECT *)SDL_calloc(1, sizeof(*effect));
@@ -443,6 +448,21 @@ DIEFFECT *CreateRumbleEffectData(Sint16 magnitude)
         return NULL;
     }
     effect->dwFlags |= DIEFF_CARTESIAN;
+
+    if (constant) {
+        force = (DICONSTANTFORCE *)SDL_calloc(1, sizeof(*force));
+        if (!force) {
+            FreeRumbleEffectData(effect);
+            return NULL;
+        }
+        force->lMagnitude = CONVERT_MAGNITUDE(magnitude);
+
+        // short pulses re-sent while active, so the pad stops by itself if it ignores Stop
+        effect->dwDuration = DINPUT_RUMBLE_PULSE_MS * 1000;
+        effect->cbTypeSpecificParams = sizeof(*force);
+        effect->lpvTypeSpecificParams = force;
+        return effect;
+    }
 
     periodic = (DIPERIODIC *)SDL_calloc(1, sizeof(*periodic));
     if (!periodic) {
@@ -1311,6 +1331,7 @@ static bool SDL_DINPUT_JoystickInitRumble(SDL_Joystick *joystick, Sint16 magnitu
 {
     HRESULT result;
     RumbleAxes axes;
+    DIEFFECTINFO info;
     DWORD i;
 
     // Reset and then enable actuators
@@ -1330,8 +1351,14 @@ static bool SDL_DINPUT_JoystickInitRumble(SDL_Joystick *joystick, Sint16 magnitu
         return SetDIerror("IDirectInputDevice8::SendForceFeedbackCommand(DISFFC_SETACTUATORSON)", result);
     }
 
+    // Rumble pad drivers play a constant force as plain motor strength (as N-Rage's default rumble does);
+    // a slow sine can leave their motors still. Sine stays for devices without constant force.
+    SDL_zero(info);
+    info.dwSize = sizeof(info);
+    joystick->hwdata->ff_constant = SUCCEEDED(IDirectInputDevice8_GetEffectInfo(joystick->hwdata->InputDevice, &info, &GUID_ConstantForce));
+
     // Create the effect
-    joystick->hwdata->ffeffect = CreateRumbleEffectData(magnitude);
+    joystick->hwdata->ffeffect = CreateRumbleEffectData(magnitude, joystick->hwdata->ff_constant);
     if (!joystick->hwdata->ffeffect) {
         return false;
     }
@@ -1349,7 +1376,8 @@ static bool SDL_DINPUT_JoystickInitRumble(SDL_Joystick *joystick, Sint16 magnitu
         joystick->hwdata->ffeffect->rgdwAxes[i] = axes.axes[i];
     }
 
-    result = IDirectInputDevice8_CreateEffect(joystick->hwdata->InputDevice, &GUID_Sine,
+    result = IDirectInputDevice8_CreateEffect(joystick->hwdata->InputDevice,
+                                              joystick->hwdata->ff_constant ? &GUID_ConstantForce : &GUID_Sine,
                                               joystick->hwdata->ffeffect, &joystick->hwdata->ffeffect_ref, NULL);
     if (FAILED(result)) {
         // don't leak the effect data on every retry
@@ -1363,33 +1391,61 @@ static bool SDL_DINPUT_JoystickInitRumble(SDL_Joystick *joystick, Sint16 magnitu
 bool SDL_DINPUT_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble)
 {
     HRESULT result;
+    DWORD params = DIEP_DURATION | DIEP_TYPESPECIFICPARAMS;
 
     // Scale and average the two rumble strengths
     Sint16 magnitude = (Sint16)(((low_frequency_rumble / 2) + (high_frequency_rumble / 2)) / 2);
+
+    // Constant force: the X direction's sign picks the motor (-1 left, +1 right, 0 both, as on Sanwa's own test
+    // page); both motors share one strength, the stronger. Weak requests get the driver's first step (1/15), not 0.
+    LONG level = CONVERT_MAGNITUDE(SDL_max(low_frequency_rumble, high_frequency_rumble) / 2);
+    const LONG direction = !high_frequency_rumble ? -1 : !low_frequency_rumble ? 1 : 0;
+    if (level > 0 && level < 667) {
+        level = 667;
+    }
 
     if (!(joystick->hwdata->Capabilities.dwFlags & DIDC_FORCEFEEDBACK)) {
         return SDL_Unsupported();
     }
 
-    if (joystick->hwdata->ff_initialized) {
-        DIPERIODIC *periodic = ((DIPERIODIC *)joystick->hwdata->ffeffect->lpvTypeSpecificParams);
-        periodic->dwMagnitude = CONVERT_MAGNITUDE(magnitude);
-
-        result = IDirectInputEffect_SetParameters(joystick->hwdata->ffeffect_ref, joystick->hwdata->ffeffect, (DIEP_DURATION | DIEP_TYPESPECIFICPARAMS));
-        if (result == DIERR_INPUTLOST) {
-            result = IDirectInputDevice8_Acquire(joystick->hwdata->InputDevice);
-            if (SUCCEEDED(result)) {
-                result = IDirectInputEffect_SetParameters(joystick->hwdata->ffeffect_ref, joystick->hwdata->ffeffect, (DIEP_DURATION | DIEP_TYPESPECIFICPARAMS));
-            }
+    if (!joystick->hwdata->ff_initialized) {
+        if (level == 0 && magnitude == 0) {
+            return true; // nothing playing yet
         }
-        if (FAILED(result)) {
-            return SetDIerror("IDirectInputDevice8::SetParameters", result);
-        }
-    } else {
         if (!SDL_DINPUT_JoystickInitRumble(joystick, magnitude)) {
             return false;
         }
         joystick->hwdata->ff_initialized = true;
+    }
+
+    // Stop rather than play zero strength, so the motors turn off at once
+    if (joystick->hwdata->ff_constant ? level == 0 : magnitude == 0) {
+        joystick->hwdata->ff_refresh_ticks = 0;
+        result = IDirectInputEffect_Stop(joystick->hwdata->ffeffect_ref);
+        // losing acquisition already stopped the effect
+        if (FAILED(result) && result != DIERR_INPUTLOST && result != DIERR_NOTEXCLUSIVEACQUIRED) {
+            return SetDIerror("IDirectInputEffect::Stop", result);
+        }
+        return true;
+    }
+
+    if (joystick->hwdata->ff_constant) {
+        ((DICONSTANTFORCE *)joystick->hwdata->ffeffect->lpvTypeSpecificParams)->lMagnitude = level;
+        joystick->hwdata->ffeffect->rglDirection[0] = direction;
+        params |= DIEP_DIRECTION;
+    } else {
+        ((DIPERIODIC *)joystick->hwdata->ffeffect->lpvTypeSpecificParams)->dwMagnitude = CONVERT_MAGNITUDE(magnitude);
+    }
+
+    result = IDirectInputEffect_SetParameters(joystick->hwdata->ffeffect_ref, joystick->hwdata->ffeffect, params);
+    if (result == DIERR_INPUTLOST) {
+        result = IDirectInputDevice8_Acquire(joystick->hwdata->InputDevice);
+        if (SUCCEEDED(result)) {
+            result = IDirectInputEffect_SetParameters(joystick->hwdata->ffeffect_ref, joystick->hwdata->ffeffect, params);
+        }
+    }
+    if (FAILED(result)) {
+        return SetDIerror("IDirectInputDevice8::SetParameters", result);
     }
 
     result = IDirectInputEffect_Start(joystick->hwdata->ffeffect_ref, 1, 0);
@@ -1402,6 +1458,7 @@ bool SDL_DINPUT_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency_rumb
     if (FAILED(result)) {
         return SetDIerror("IDirectInputDevice8::Start", result);
     }
+    joystick->hwdata->ff_refresh_ticks = joystick->hwdata->ff_constant ? SDL_GetTicks() + DINPUT_RUMBLE_REFRESH_MS : 0;
     return true;
 }
 
@@ -1579,6 +1636,12 @@ void SDL_DINPUT_JoystickUpdate(SDL_Joystick *joystick)
         IDirectInputDevice8_Poll(joystick->hwdata->InputDevice);
     }
 
+    // keep the constant-force pulse going until rumble is stopped
+    if (joystick->hwdata->ff_refresh_ticks && SDL_GetTicks() >= joystick->hwdata->ff_refresh_ticks) {
+        IDirectInputEffect_Start(joystick->hwdata->ffeffect_ref, 1, 0);
+        joystick->hwdata->ff_refresh_ticks = SDL_GetTicks() + DINPUT_RUMBLE_REFRESH_MS;
+    }
+
     if (joystick->hwdata->first_update) {
         // Poll to get the initial state of the joystick
         UpdateDINPUTJoystickState_Polled(joystick);
@@ -1606,6 +1669,7 @@ void SDL_DINPUT_JoystickClose(SDL_Joystick *joystick)
     IDirectInputDevice8_Unacquire(joystick->hwdata->InputDevice);
     IDirectInputDevice8_Release(joystick->hwdata->InputDevice);
     joystick->hwdata->ff_initialized = false;
+    joystick->hwdata->ff_refresh_ticks = 0;
 }
 
 void SDL_DINPUT_JoystickQuit(void)

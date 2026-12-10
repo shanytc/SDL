@@ -81,6 +81,8 @@ struct joystick_hwdata
     int NumInputs;
     int NumSliders;
     bool ff_initialized;
+    bool ff_constant; // rumble effect is a constant force, not a sine
+    Uint64 ff_refresh_ticks; // when to re-send the constant-force pulse; 0 = idle
     DIEFFECT *ffeffect;
     LPDIRECTINPUTEFFECT ffeffect_ref;
 #endif
