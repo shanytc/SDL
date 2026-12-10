@@ -1631,7 +1631,14 @@ static bool HIDAPI_DriverSwitch_ActuallyRumbleJoystick(SDL_DriverSwitch_Context 
     const Uint8 k_ucLowFreq = 0x3D;
     const Uint16 k_usLowFreqAmp = EncodeRumbleLowAmplitude(low_frequency_rumble);
 
-    if (low_frequency_rumble || high_frequency_rumble) {
+    if ((low_frequency_rumble || high_frequency_rumble) &&
+        ctx->m_eControllerType == k_eSwitchDeviceInfoControllerType_ProController) {
+        // Pro Controller: left actuator = low, right = high, as for a Joy-Con pair; equal values play as before
+        EncodeRumble(&ctx->m_RumblePacket.rumbleData[0], k_usHighFreq, EncodeRumbleHighAmplitude(low_frequency_rumble),
+                     k_ucLowFreq, EncodeRumbleLowAmplitude(low_frequency_rumble));
+        EncodeRumble(&ctx->m_RumblePacket.rumbleData[1], k_usHighFreq, EncodeRumbleHighAmplitude(high_frequency_rumble),
+                     k_ucLowFreq, EncodeRumbleLowAmplitude(high_frequency_rumble));
+    } else if (low_frequency_rumble || high_frequency_rumble) {
         EncodeRumble(&ctx->m_RumblePacket.rumbleData[0], k_usHighFreq, k_ucHighFreqAmp, k_ucLowFreq, k_usLowFreqAmp);
         EncodeRumble(&ctx->m_RumblePacket.rumbleData[1], k_usHighFreq, k_ucHighFreqAmp, k_ucLowFreq, k_usLowFreqAmp);
     } else {
